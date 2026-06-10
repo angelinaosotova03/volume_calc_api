@@ -2,13 +2,13 @@ import math
 
 # Нормы расхода реагентов для матричного кислотного ОПЗ
 _KS_PER_PERF_M      = 0.8    # м³ КС на 1 м перфорации
-_TOVAR_KISLOTA_FRAC = 0.45   # доля товарной HCl 33% в объёме КС
-_PLAVIKOV_FRAC      = 0.02   # доля плавиковой кислоты в объёме КС
-_STABILIZER_FRAC    = 0.008  # доля стабилизатора Fe³⁺
-_INHIBITOR_FRAC     = 0.004  # доля ингибитора коррозии
-_INTENSIFIER_FRAC   = 0.006  # доля активатора/интенсификатора
-_BACL2_KG_PER_M3    = 5.0    # кг BaCl₂ на м³ КС
-_BACL2_SOLUTION_RHO = 1200.0 # кг/м³ — плотность раствора BaCl₂
+_TOVAR_KISLOTA_FRAC = 0.45   # доля товарной HCl 33% в объёме КС (без заданного состава)
+_PLAVIKOV_FRAC      = 0.02   # доля плавиковой кислоты в объёме КС (без заданного состава)
+
+# Константы для расчёта навески БФФА (NH4HF2) под целевую концентрацию HF
+_M_NH4HF2    = 57.04   # молярная масса NH4HF2, г/моль
+_M_HF        = 20.01   # молярная масса HF, г/моль
+_SOLUTION_RHO = 1000.0 # плотность раствора КС, кг/м³
 
 
 def _inner_vol(d: float, thikness: float, length: float) -> float:
@@ -25,6 +25,7 @@ def calculate(
     perf_depth:   float,
     grp_done:     int,
     grp_mass:     float,
+    composition:  dict | None = None,
 ) -> dict:
     # Объём внутренней полости НКТ (сумма по секциям)
     nkt_vol, prev_bottom = 0.0, 0.0
@@ -47,18 +48,53 @@ def calculate(
     # Продавочная жидкость = объём скважины от насоса до перфораций + объём трещины
     fluid_vol = nkt_vol + annular_vol + grp_frac_vol
 
+    # Доли кислотных компонентов в объёме КС: если задан кислотный состав
+    # месторождения — берём его проценты (HCl, лимонная, уксусная), иначе —
+    # нормы по умолчанию (только товарная HCl и плавиковая HF).
+    if composition is not None:
+        tovar_kislota_frac = composition.get("hcl", 0.0) / 100
+        citric_acid_frac   = composition.get("citric_acid", 0.0) / 100
+        acetic_acid_frac   = composition.get("acetic_acid", 0.0) / 100
+
+        # HF и БФФА — взаимоисключающий выбор: либо плавиковая кислота по
+        # проценту объёма КС, либо навеска БФФА под целевую концентрацию HF
+        # (рассчитывается по объёму КС как объёму раствора).
+        if composition.get("hf_mode", "hf") == "bffa":
+            plavikov_frac = 0.0
+            c_hf          = composition.get("bffa_chf", 0.0)
+            mass_hf       = (c_hf / 100) * _SOLUTION_RHO * ks_vol
+            bffa_mass     = mass_hf * _M_NH4HF2 / (2 * _M_HF)
+        else:
+            plavikov_frac = composition.get("hf", 0.0) / 100
+            bffa_mass     = 0.0
+    else:
+        tovar_kislota_frac = _TOVAR_KISLOTA_FRAC
+        plavikov_frac      = _PLAVIKOV_FRAC
+        citric_acid_frac   = 0.0
+        acetic_acid_frac   = 0.0
+        bffa_mass          = 0.0
+
+    composition = composition or {}
+
+    # Дополнительные компоненты: каждый задаётся как доля объёма КС (% об. КС),
+    # объём считается так же, как для лимонной/уксусной кислот.
+    additives_in = composition.get("additives") or []
+    additives_result = []
+    additives_vol_total = 0.0
+    for item in additives_in:
+        conc = (item.get("concentration") or 0.0) / 100
+        vol  = ks_vol * conc
+        additives_vol_total += vol
+        additives_result.append({"name": item.get("name", ""), "vol": round(vol, 3)})
+
     # Реагенты
-    tovar_kislota_vol = ks_vol * _TOVAR_KISLOTA_FRAC
-    plavikov_vol      = ks_vol * _PLAVIKOV_FRAC
-    stabilizer_vol    = ks_vol * _STABILIZER_FRAC
-    inhibitor_vol     = ks_vol * _INHIBITOR_FRAC
-    intensifier_vol   = ks_vol * _INTENSIFIER_FRAC
-    hlor_bar_mass     = ks_vol * _BACL2_KG_PER_M3
-    hlor_bar_vol      = hlor_bar_mass / _BACL2_SOLUTION_RHO
+    tovar_kislota_vol = ks_vol * tovar_kislota_frac
+    plavikov_vol      = ks_vol * plavikov_frac
+    citric_acid_vol   = ks_vol * citric_acid_frac
+    acetic_acid_vol   = ks_vol * acetic_acid_frac
     water_vol         = max(
         0.0,
-        ks_vol - tovar_kislota_vol - plavikov_vol
-        - stabilizer_vol - inhibitor_vol - intensifier_vol - hlor_bar_vol,
+        ks_vol - tovar_kislota_vol - plavikov_vol - citric_acid_vol - acetic_acid_vol - additives_vol_total,
     )
 
     def r3(v: float) -> float:
@@ -69,12 +105,11 @@ def calculate(
         "ks_vol":            r3(ks_vol),
         "fluid_vol":         r3(fluid_vol),
         "tovar_kislota_vol": r3(tovar_kislota_vol),
-        "hlor_bar_mass":     r3(hlor_bar_mass),
-        "hlor_bar_vol":      r3(hlor_bar_vol),
-        "stabilizer_vol":    r3(stabilizer_vol),
-        "inhibitor_vol":     r3(inhibitor_vol),
-        "intensifier_vol":   r3(intensifier_vol),
         "plavikov_vol":      r3(plavikov_vol),
+        "citric_acid_vol":   r3(citric_acid_vol),
+        "acetic_acid_vol":   r3(acetic_acid_vol),
+        "bffa_mass":         r3(bffa_mass),
+        "additives":         additives_result,
         "water_vol":         r3(water_vol),
         "perf_sum":          perf_sum,
     }
